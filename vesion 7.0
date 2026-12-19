@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         VMU Blazor Auto ĐKT v7.1
+// @name         VMU Blazor Auto ĐKT v7.0
 // @namespace    https://dktt.vimaru.edu.vn/
-// @version      7.1.0
+// @version      7.00
 // @description  Tự động đăng ký tín chỉ trên dktt.vimaru.edu.vn: chống nhảy môn, khóa nhóm TH cùng lớp (ưu tiên TH1), chọn giảng viên (tùy chọn) và giao diện thẻ trực quan
 // @match        https://dktt.vimaru.edu.vn/*
 // @run-at       document-idle

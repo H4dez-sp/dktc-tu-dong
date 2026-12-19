@@ -1,0 +1,2095 @@
+// ==UserScript==
+// @name         VMU Blazor Auto ĐKT v7.1
+// @namespace    https://dktt.vimaru.edu.vn/
+// @version      7.1.1
+// @description  Tự động đăng ký tín chỉ trên dktt.vimaru.edu.vn: chống nhảy môn, khóa nhóm TH cùng lớp (ưu tiên TH1), chọn giảng viên (tùy chọn) và kéo thả ở cả trạng thái thu nhỏ/mở rộng
+// @match        https://dktt.vimaru.edu.vn/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STORAGE_ITEMS_KEY = 'vmu_blazor_items_v7';
+  const STORAGE_SETTINGS_KEY = 'vmu_blazor_settings_v7';
+  const STORAGE_POS_KEY = 'vmu_blazor_pos_v7';
+  const LEGACY_KEYS = ['vmu_blazor_queue_v6', 'vmu_blazor_queue_v5'];
+
+  const CONFIG = {
+    stepDelayMs: 380,
+    retryRoundDelayMs: 2000,
+    domWaitTimeoutMs: 8000,
+    loadingSelectors: '.spinner-border, .spinner-grow, .blockUI, .blockOverlay, .loading, [aria-busy="true"]',
+    toastSelectors: '#toast-container .toast, .toast, .swal2-popup, .alert',
+    overlaySelectors: '.modal.show .modal-content, .modal[style*="display: block"] .modal-content, .modal-dialog, .offcanvas-on, .offcanvas.show, .drawer-on, [role="dialog"]'
+  };
+
+  const defaultSettings = {
+    sameLecturePracticeFallback: true,  // N01.TH2 đầy/trùng -> đổi sang N01.TH1 / N01.TH3 cùng lớp N01
+    fallbackOtherLecture: false,        // TẮT mặc định: không tự nhảy sang N02/N03 khi N01 đầy
+    skipFullClasses: true,              // Bỏ qua lớp đã đầy (X/X) trước khi bấm
+    allowChangeSchedule: false,         // Cho phép bấm "Đổi lịch" nếu môn đã đăng ký
+    lockReload: true                    // Khóa chống F5 / đóng nhầm tab
+  };
+
+  const state = {
+    running: false,
+    clickedShowAll: false,
+    activeTab: 'queue',
+    editingId: null,
+    unreadLogs: 0,
+    items: [],
+    settings: { ...defaultSettings }
+  };
+
+  // ================= 1. KHÓA CHỐNG NHẤN NHẦM F5 / ĐÓNG TAB =================
+  window.addEventListener('beforeunload', (e) => {
+    if (!state.settings.lockReload) return;
+    e.preventDefault();
+    e.returnValue = 'Đang bật khóa bảo vệ phiên Blazor VMU!';
+  });
+
+  // ================= 2. HÀM TIỆN ÍCH CƠ BẢN =================
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function uid() {
+    return 'm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function norm(str) {
+    return (str || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function stripAccents(str) {
+    return norm(str).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+  }
+
+  function hasVietnameseAccents(str) {
+    return /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(str || '');
+  }
+
+  function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function canonAlphaNum(str) {
+    return norm(str)
+      .replace(/\s*[.\-\/_ ]+\s*/g, '.')
+      .replace(/([a-z]+)0*(\d+)/gi, (_, prefix, num) => `${prefix.toLowerCase()}${Number(num)}`);
+  }
+
+  function hasStandaloneToken(text, token) {
+    if (!token) return false;
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(token)}(?:$|[^a-z0-9])`, 'i');
+    return re.test(text);
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isOutsidePanel(el) {
+    const app = document.getElementById('vmu-app-root');
+    return !app || !app.contains(el);
+  }
+
+  function isBlazorBlocked() {
+    const bodyText = norm(document.body?.innerText || '');
+    if (bodyText.includes('phòng chờ đăng ký tín chỉ') || bodyText.includes('đang kết nối phòng chờ')) {
+      return 'Đang ở Phòng chờ (tạm dừng, không F5)';
+    }
+
+    const reconnectModal = document.getElementById('components-reconnect-modal');
+    if (reconnectModal && (
+      reconnectModal.classList.contains('components-reconnect-show') ||
+      reconnectModal.classList.contains('components-reconnect-failed') ||
+      reconnectModal.classList.contains('components-reconnect-rejected') ||
+      isVisible(reconnectModal)
+    )) {
+      return 'Mất kết nối SignalR, đang chờ Blazor nối lại...';
+    }
+
+    const errorUI = document.getElementById('blazor-error-ui');
+    if (errorUI && isVisible(errorUI)) {
+      return 'Lỗi Blazor Circuit (#blazor-error-ui)';
+    }
+
+    return null;
+  }
+
+  function isLoadingVisible() {
+    return Array.from(document.querySelectorAll(CONFIG.loadingSelectors))
+      .some((el) => isOutsidePanel(el) && isVisible(el));
+  }
+
+  function waitForDomCondition(predicate, timeoutMs = CONFIG.domWaitTimeoutMs) {
+    return new Promise((resolve) => {
+      const immediate = predicate();
+      if (immediate) return resolve(immediate);
+
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        observer.disconnect();
+        clearTimeout(timer);
+        clearInterval(poller);
+        resolve(val);
+      };
+
+      const check = () => {
+        if (!state.running) return finish(null);
+        const res = predicate();
+        if (res) finish(res);
+      };
+
+      const observer = new MutationObserver(check);
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+      const poller = setInterval(check, 180);
+      const timer = setTimeout(() => finish(null), timeoutMs);
+    });
+  }
+
+  async function waitUntilIdle(timeoutMs = 5000) {
+    await waitForDomCondition(() => !isLoadingVisible(), timeoutMs);
+  }
+
+  function safeClick(el) {
+    if (!el || !el.isConnected || !isVisible(el)) return false;
+    if (el.disabled || el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    el.click();
+    return true;
+  }
+
+  // ================= 3. LƯU TRỮ & CHUYỂN ĐỔI DỮ LIỆU TỪ v6.9 =================
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(state.settings));
+    } catch (_) {}
+  }
+
+  function saveItems() {
+    try {
+      const clean = state.items.map((it) => ({
+        id: it.id,
+        courseKey: it.courseKey,
+        classInput: it.classInput,
+        teacherInput: it.teacherInput
+      }));
+      localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(clean));
+    } catch (_) {}
+  }
+
+  function savePosition(left, top) {
+    try {
+      localStorage.setItem(STORAGE_POS_KEY, JSON.stringify({ left, top }));
+    } catch (_) {}
+  }
+
+  function loadSavedPosition() {
+    try {
+      const pos = JSON.parse(localStorage.getItem(STORAGE_POS_KEY) || 'null');
+      if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+        return { left: pos.left, top: pos.top };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function createRuntimeItem({ id, courseKey, classInput = '', teacherInput = '' }) {
+    return {
+      id: id || uid(),
+      courseKey: (courseKey || '').trim(),
+      classInput: (classInput || '').trim(),
+      teacherInput: (teacherInput || '').trim(),
+      status: 'pending',      // pending | running | done | warn | fatal
+      statusText: 'Chờ xử lý',
+      excludedSignatures: new Set()
+    };
+  }
+
+  function parseBulkTextToItems(rawText) {
+    return (rawText || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((line) => {
+        let courseKey = '';
+        let classInput = '';
+        let teacherInput = '';
+
+        const parts = line.split('|').map((s) => s.trim());
+        if (parts.length >= 3) {
+          courseKey = parts[0];
+          classInput = parts[1];
+          teacherInput = parts.slice(2).join(' ');
+        } else if (parts.length === 2) {
+          const inlineMatch = parts[0].match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+          if (inlineMatch) {
+            courseKey = inlineMatch[1].trim();
+            classInput = inlineMatch[2].trim();
+            teacherInput = parts[1];
+          } else {
+            courseKey = parts[0];
+            classInput = parts[1];
+          }
+        } else {
+          const inlineMatch = line.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+          if (inlineMatch) {
+            courseKey = inlineMatch[1].trim();
+            classInput = inlineMatch[2].trim();
+          } else {
+            courseKey = line;
+          }
+        }
+
+        return createRuntimeItem({ courseKey, classInput, teacherInput });
+      })
+      .filter((x) => x.courseKey);
+  }
+
+  function loadInitialData() {
+    try {
+      const savedSet = JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || 'null');
+      if (savedSet && typeof savedSet === 'object') {
+        state.settings = { ...defaultSettings, ...savedSet };
+      }
+    } catch (_) {}
+
+    try {
+      const savedItems = JSON.parse(localStorage.getItem(STORAGE_ITEMS_KEY) || 'null');
+      if (Array.isArray(savedItems) && savedItems.length > 0) {
+        state.items = savedItems.map((x) => createRuntimeItem(x));
+        return;
+      }
+    } catch (_) {}
+
+    for (const k of LEGACY_KEYS) {
+      const legacy = localStorage.getItem(k);
+      if (legacy && legacy.trim()) {
+        state.items = parseBulkTextToItems(legacy);
+        saveItems();
+        break;
+      }
+    }
+  }
+
+  // ================= 4. PHÂN TÍCH MÃ LỚP (N01.TH2), ƯU TIÊN TH1 & GIẢNG VIÊN =================
+  function parseClassSpec(rawSpec) {
+    const [codePartRaw, timeHintRaw] = (rawSpec || '').split('@');
+    const codePart = norm(codePartRaw).replace(/^[(\[]+|[)\]]+$/g, '').trim();
+    const timeHint = norm(timeHintRaw);
+
+    const isWildcard = codePart === '' || codePart === '*';
+    let lecture = '';
+    let practice = '';
+    let anyPractice = false;
+
+    if (!isWildcard) {
+      const comboMatch = codePart.match(/^([a-z]+0*\d+)\s*[.\-\/_ ]+\s*(th0*\d+|\*)$/i);
+      if (comboMatch) {
+        lecture = canonAlphaNum(comboMatch[1]);
+        if (comboMatch[2] === '*') anyPractice = true;
+        else practice = canonAlphaNum(comboMatch[2]);
+      } else if (/^th0*\d+$/i.test(codePart)) {
+        practice = canonAlphaNum(codePart);
+      } else if (/^[a-z]+0*\d+$/i.test(codePart)) {
+        lecture = canonAlphaNum(codePart);
+      }
+    }
+
+    return {
+      raw: (rawSpec || '').trim(),
+      isWildcard,
+      codePart,
+      codeCanon: canonAlphaNum(codePart),
+      lecture,
+      practice,
+      anyPractice,
+      timeHint
+    };
+  }
+
+  function getItemSpecsAndTeachers(item) {
+    const specs = (item.classInput || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(parseClassSpec);
+    const teachers = (item.teacherInput || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return { specs, teachers };
+  }
+
+  // Giữ nguyên logic v6.9: ưu tiên TH1 (3) > nhóm TH khác (2) > lớp thường (0)
+  function getPracticePriority(rowText) {
+    const t = norm(rowText);
+    if (/(?:^|[^a-z0-9])th0*1(?:$|[^a-z0-9])/i.test(t)) return 3;
+    if (/(?:^|[^a-z0-9])th0*\d+(?:$|[^a-z0-9])/i.test(t)) return 2;
+    return 0;
+  }
+
+  // Tách chính xác lớp lý thuyết (vd: n1) và nhóm thực hành (vd: th2) từ tên lớp trên web
+  function extractClassIdentity(primaryCellText, fullText) {
+    const sources = [primaryCellText || '', fullText || ''];
+
+    for (const src of sources) {
+      const t = norm(src);
+      if (!t) continue;
+
+      const parens = Array.from(t.matchAll(/\(([^)]+)\)/g)).map((m) => m[1].trim());
+      for (const p of parens) {
+        const combo = p.match(/^([a-z]+0*\d+)\s*[.\-\/_ ]+\s*(th0*\d+)$/i);
+        if (combo) {
+          return {
+            lecture: canonAlphaNum(combo[1]),
+            practice: canonAlphaNum(combo[2]),
+            hasPractice: true,
+            displayCode: `${combo[1]}.${combo[2]}`.toUpperCase()
+          };
+        }
+        const lecOnly = p.match(/^([a-z]+0*\d+)$/i);
+        if (lecOnly && !/^th\d+$/i.test(lecOnly[1])) {
+          return {
+            lecture: canonAlphaNum(lecOnly[1]),
+            practice: '',
+            hasPractice: false,
+            displayCode: lecOnly[1].toUpperCase()
+          };
+        }
+      }
+
+      const comboInline = t.match(/(?:^|[^a-z0-9])([a-z]+0*\d+)\s*[.\-\/_ ]+\s*(th0*\d+)(?:$|[^a-z0-9])/i);
+      if (comboInline) {
+        return {
+          lecture: canonAlphaNum(comboInline[1]),
+          practice: canonAlphaNum(comboInline[2]),
+          hasPractice: true,
+          displayCode: `${comboInline[1]}.${comboInline[2]}`.toUpperCase()
+        };
+      }
+    }
+
+    const tFull = norm(fullText);
+    const lecInline = tFull.match(/(?:^|[^a-z0-9])(n0*\d+)(?:$|[^a-z0-9])/i);
+    const thInline = tFull.match(/(?:^|[^a-z0-9])(th0*\d+)(?:$|[^a-z0-9])/i);
+    if (lecInline) {
+      return {
+        lecture: canonAlphaNum(lecInline[1]),
+        practice: thInline ? canonAlphaNum(thInline[1]) : '',
+        hasPractice: Boolean(thInline),
+        displayCode: thInline ? `${lecInline[1]}.${thInline[1]}`.toUpperCase() : lecInline[1].toUpperCase()
+      };
+    }
+
+    return { lecture: '', practice: '', hasPractice: false, displayCode: '' };
+  }
+
+  function matchesTimeHint(rowText, timeHint) {
+    if (!timeHint) return true;
+    const t = norm(rowText);
+    return t.includes(timeHint) || stripAccents(t).includes(stripAccents(timeHint));
+  }
+
+  function scoreBlockExactSpec(block, spec) {
+    if (!spec || spec.isWildcard) {
+      return matchesTimeHint(block.fullText, spec?.timeHint) ? 10 : 0;
+    }
+    if (!matchesTimeHint(block.fullText, spec.timeHint)) return 0;
+
+    const id = block.identity;
+    const t = norm(block.fullText);
+    const parensCanon = Array.from(t.matchAll(/\(([^)]+)\)/g)).map((m) => canonAlphaNum(m[1]));
+
+    if (spec.lecture && spec.practice) {
+      if (id.lecture === spec.lecture && id.practice === spec.practice) return 100;
+      if (parensCanon.includes(`${spec.lecture}.${spec.practice}`)) return 95;
+      return 0;
+    }
+
+    if (spec.lecture && spec.anyPractice) {
+      return (id.lecture === spec.lecture && id.hasPractice) ? 95 : 0;
+    }
+
+    if (spec.lecture && !spec.practice) {
+      if (id.lecture === spec.lecture && !id.hasPractice) return 100;
+      if (parensCanon.includes(spec.lecture)) return 95;
+      return 0;
+    }
+
+    if (!spec.lecture && spec.practice) {
+      return id.practice === spec.practice ? 90 : 0;
+    }
+
+    if (parensCanon.includes(spec.codeCanon)) return 95;
+    if (hasStandaloneToken(t, spec.codePart)) return 75;
+    return 0;
+  }
+
+  // Khớp nhóm thực hành CÙNG LỚP lý thuyết (vd: yêu cầu N01.TH2 -> khớp N01.TH1, N01.TH3; TUYỆT ĐỐI không khớp N02.THx)
+  function matchesSameLecturePractice(block, spec) {
+    if (!spec || !spec.lecture) return false;
+    if (!matchesTimeHint(block.fullText, spec.timeHint)) return false;
+    const id = block.identity;
+    return Boolean(id.lecture && id.lecture === spec.lecture && id.hasPractice);
+  }
+
+  function matchesTeacherName(rowText, teacherQuery) {
+    const q = norm(teacherQuery);
+    if (!q) return false;
+    const t = norm(rowText);
+    if (hasVietnameseAccents(q)) return t.includes(q);
+    return stripAccents(t).includes(stripAccents(q));
+  }
+
+  function findMatchedTeacherIndex(rowText, teachers) {
+    if (!teachers || teachers.length === 0) return -1;
+    for (let i = 0; i < teachers.length; i++) {
+      if (matchesTeacherName(rowText, teachers[i])) return i;
+    }
+    return -1;
+  }
+
+  function extractShortLabel(block) {
+    const code = block.identity.displayCode || block.ownText.slice(0, 32);
+    const cap = block.capacityText ? ` [${block.capacityText}]` : '';
+    const gv = block.teacherDisplay ? ` · ${block.teacherDisplay}` : '';
+    return `${code}${cap}${gv}`;
+  }
+
+  // ================= 5. CHẤM ĐIỂM KHỚP MÔN CHẶT CHẼ (CHỐNG NHẢY MÔN) =================
+  function cleanCourseTitle(text) {
+    // Chỉ loại bỏ ngoặc chứa mã lớp (N01, N01.TH2, TH1) hoặc số tín chỉ (3 TC), giữ nguyên ngoặc thuộc tên môn
+    return norm(text)
+      .replace(/\(\s*(?:[a-z]+0*\d+(?:\s*[.\-\/_ ]+\s*th0*\d+)?|th0*\d+|\d+\s*tc)\s*\)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function scoreCourseMatch(cellText, courseKey) {
+    const keyRaw = norm(courseKey);
+    const keyClean = cleanCourseTitle(courseKey);
+    const keyNoAcc = stripAccents(keyClean);
+    if (!keyClean) return 0;
+
+    const raw = norm(cellText);
+    const cleaned = cleanCourseTitle(cellText);
+    const noAcc = stripAccents(cleaned);
+    if (!cleaned) return 0;
+
+    const lenDiffPenalty = Math.min(12, Math.floor(Math.abs(cleaned.length - keyClean.length) / 3));
+
+    if (raw === keyRaw || cleaned === keyClean) return 100;
+    if (noAcc === keyNoAcc) return 96;
+
+    if (hasVietnameseAccents(keyClean)) {
+      const reWord = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegex(keyClean)}(?:$|[^\\p{L}\\p{N}])`, 'iu');
+      if (reWord.test(cleaned)) return Math.max(60, 84 - lenDiffPenalty);
+      if (cleaned.startsWith(keyClean)) return Math.max(50, 70 - lenDiffPenalty);
+      if (keyClean.length >= 6 && cleaned.includes(keyClean)) return Math.max(35, 50 - lenDiffPenalty);
+      return 0;
+    }
+
+    const reWordNoAcc = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(keyNoAcc)}(?:$|[^a-z0-9])`, 'i');
+    if (reWordNoAcc.test(noAcc)) return Math.max(55, 80 - lenDiffPenalty);
+    if (noAcc.startsWith(keyNoAcc) && keyNoAcc.length >= 5) return Math.max(45, 64 - lenDiffPenalty);
+    if (keyNoAcc.length >= 7 && noAcc.includes(keyNoAcc)) return Math.max(30, 44 - lenDiffPenalty);
+    return 0;
+  }
+
+  // ================= 6. PHÂN LOẠI BẢNG, ROWSPAN & KIỂM TRA SĨ SỐ =================
+  function getTableHeaders(table) {
+    return Array.from(table.querySelectorAll('thead th')).map((th) => norm(th.innerText));
+  }
+
+  function getVisibleTables(root = document) {
+    return Array.from(root.querySelectorAll('table.table, table'))
+      .filter((t) => isOutsidePanel(t) && isVisible(t));
+  }
+
+  function isCatalogTable(table) {
+    if (!table || table.closest('.modal, .offcanvas, [role="dialog"]')) return false;
+    const h = getTableHeaders(table);
+    return h.includes('học phần') && h.includes('trạng thái') && !h.includes('lớp học phần');
+  }
+
+  function isRegisteredTable(table) {
+    if (!table || table.closest('.modal, .offcanvas, [role="dialog"]')) return false;
+    const h = getTableHeaders(table);
+    if (!h.includes('lớp học phần')) return false;
+    const hasCancel = Array.from(table.querySelectorAll('a, button')).some((b) => norm(b.innerText).includes('hủy đăng ký'));
+    if (hasCancel) return true;
+    return getVisibleTables().some((t) => isCatalogTable(t));
+  }
+
+  function isClassSelectionTable(table) {
+    if (!table || isCatalogTable(table) || isRegisteredTable(table)) return false;
+    const h = getTableHeaders(table);
+    const hasClassHeader = h.some((x) =>
+      x.includes('lớp học phần') ||
+      x.includes('giảng viên') ||
+      x.includes('thời khóa biểu') ||
+      x.includes('lịch học') ||
+      x.includes('sĩ số') ||
+      x.includes('đã đk') ||
+      x.includes('nhóm')
+    );
+    if (hasClassHeader) return true;
+    if (table.closest('.modal, .offcanvas, [role="dialog"]')) {
+      return Boolean(table.querySelector('tbody tr'));
+    }
+    return false;
+  }
+
+  function findCatalogTables() {
+    return getVisibleTables().filter(isCatalogTable);
+  }
+
+  function findRegisteredTable() {
+    return getVisibleTables().find(isRegisteredTable) || null;
+  }
+
+  function findActiveOverlay() {
+    const candidates = Array.from(document.querySelectorAll(CONFIG.overlaySelectors))
+      .filter((el) => isOutsidePanel(el) && isVisible(el) && !el.classList.contains('swal2-popup'));
+    if (candidates.length === 0) return null;
+    const deepest = candidates.filter((el) => !candidates.some((other) => other !== el && el.contains(other)));
+    return deepest[deepest.length - 1] || candidates[candidates.length - 1];
+  }
+
+  function findClassSelectionScope() {
+    const overlay = findActiveOverlay();
+    if (overlay) {
+      const hasTableOrAction = overlay.querySelector('table tbody tr') ||
+        Array.from(overlay.querySelectorAll('button, a.btn')).some((b) => isVisible(b) && ['đăng ký', 'chọn'].some((k) => norm(b.innerText).includes(k)));
+      if (hasTableOrAction) return { type: 'overlay', container: overlay };
+    }
+
+    const classTables = getVisibleTables().filter(isClassSelectionTable);
+    if (classTables.length > 0) {
+      const isCatalogVisible = findCatalogTables().length > 0;
+      return { type: isCatalogVisible ? 'inline' : 'page', container: classTables[classTables.length - 1] };
+    }
+
+    return null;
+  }
+
+  function findButtonInRow(row, allowedTexts, forbiddenTexts = ['hủy']) {
+    if (!row || !row.isConnected) return null;
+    const controls = Array.from(row.querySelectorAll('a, button, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"]'))
+      .filter((el) => {
+        if (!isVisible(el) || el.disabled || el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true') {
+          return false;
+        }
+        if (el.tagName === 'A' && el.classList.contains('p-0')) return false;
+        return true;
+      });
+
+    const exactMatch = controls.find((el) => {
+      if (el.type === 'checkbox' || el.type === 'radio') return false;
+      const t = norm(el.innerText || el.value || el.getAttribute('title') || '');
+      if (forbiddenTexts.some((f) => t.includes(f))) return false;
+      return allowedTexts.some((a) => t === a);
+    });
+    if (exactMatch) return exactMatch;
+
+    return controls.find((el) => {
+      if (el.type === 'checkbox' || el.type === 'radio') return !el.checked;
+      const t = norm(el.innerText || el.value || el.getAttribute('title') || '');
+      if (forbiddenTexts.some((f) => t.includes(f))) return false;
+      return allowedTexts.some((a) => t.includes(a));
+    }) || null;
+  }
+
+  function findButtonInRows(rows, allowedTexts, forbiddenTexts = ['hủy']) {
+    for (const r of rows) {
+      const btn = findButtonInRow(r, allowedTexts, forbiddenTexts);
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  function checkBlockCapacity(rows) {
+    for (const r of rows) {
+      const tds = Array.from(r.querySelectorAll('td'));
+      for (const td of tds) {
+        const txt = norm(td.innerText);
+        if (txt === 'đã đầy' || txt === 'hết chỗ') {
+          return { full: true, ratio: txt, remaining: 0 };
+        }
+        const m = txt.match(/^(\d{1,3})\s*\/\s*(\d{1,3})$/);
+        if (m) {
+          const cur = parseInt(m[1], 10);
+          const max = parseInt(m[2], 10);
+          if (max > 0) {
+            return { full: cur >= max, ratio: `${cur}/${max}`, remaining: Math.max(0, max - cur) };
+          }
+        }
+      }
+    }
+    return { full: false, ratio: '', remaining: 1 };
+  }
+
+  function extractLogicalRows(container) {
+    const tables = getVisibleTables(container);
+    const leafTables = tables.filter((t) => !tables.some((other) => other !== t && t.contains(other)));
+    const targetRoots = leafTables.length > 0 ? leafTables : [container];
+
+    const allBlocks = [];
+
+    for (const root of targetRoots) {
+      const headers = root.tagName === 'TABLE' ? getTableHeaders(root) : [];
+      const teacherColIdx = headers.findIndex((h) => h.includes('giảng viên') || h.includes('giáo viên'));
+      const classColIdx = headers.findIndex((h) => h.includes('lớp học phần') || h.includes('học phần') || h.includes('tên lớp'));
+
+      const trs = Array.from(root.querySelectorAll('tbody > tr, tr'))
+        .filter((tr) => isVisible(tr) && !tr.querySelector('th') && !tr.querySelector('table'));
+
+      const activeSpans = [];
+      const tableBlocks = [];
+
+      for (const tr of trs) {
+        const cells = Array.from(tr.children).filter((c) => c.tagName === 'TD');
+        if (cells.length === 0) continue;
+        if (cells.length === 1 && parseInt(cells[0].getAttribute('colspan') || '1', 10) >= 3) continue;
+
+        const inheritedParts = [];
+        let inheritedTeacher = '';
+        let inheritedClassText = '';
+        for (let i = activeSpans.length - 1; i >= 0; i--) {
+          inheritedParts.push(activeSpans[i].text);
+          if (activeSpans[i].isTeacher && !inheritedTeacher) inheritedTeacher = activeSpans[i].rawText;
+          if (activeSpans[i].isClassCol && !inheritedClassText) inheritedClassText = activeSpans[i].rawText;
+          activeSpans[i].remaining -= 1;
+          if (activeSpans[i].remaining <= 0) activeSpans.splice(i, 1);
+        }
+
+        const ownText = norm(tr.innerText);
+        const hasActionBtn = Boolean(findButtonInRow(tr, ['đăng ký', 'chọn', 'lưu'], ['hủy', 'đóng', 'quay lại']));
+
+        let ownTeacher = '';
+        if (teacherColIdx >= 0 && cells[teacherColIdx]) {
+          ownTeacher = (cells[teacherColIdx].innerText || '').replace(/\s+/g, ' ').trim();
+        }
+
+        let ownClassText = '';
+        if (classColIdx >= 0 && cells[classColIdx]) {
+          ownClassText = (cells[classColIdx].innerText || '').replace(/\s+/g, ' ').trim();
+        } else if (cells[0]) {
+          ownClassText = (cells[0].innerText || '').replace(/\s+/g, ' ').trim();
+        }
+
+        cells.forEach((td, idx) => {
+          const rs = parseInt(td.getAttribute('rowspan') || '1', 10);
+          if (rs > 1) {
+            activeSpans.push({
+              remaining: rs - 1,
+              text: norm(td.innerText),
+              rawText: (td.innerText || '').replace(/\s+/g, ' ').trim(),
+              isTeacher: idx === teacherColIdx,
+              isClassCol: idx === classColIdx || (classColIdx < 0 && idx === 0)
+            });
+          }
+        });
+
+        if (!hasActionBtn && inheritedParts.length > 0 && tableBlocks.length > 0) {
+          tableBlocks[tableBlocks.length - 1].extraText += ' ' + ownText;
+          tableBlocks[tableBlocks.length - 1].rows.push(tr);
+          if (!tableBlocks[tableBlocks.length - 1].teacherDisplay && ownTeacher) {
+            tableBlocks[tableBlocks.length - 1].teacherDisplay = ownTeacher;
+          }
+        } else {
+          tableBlocks.push({
+            primaryRow: tr,
+            rows: [tr],
+            ownText,
+            inheritedText: inheritedParts.join(' '),
+            extraText: '',
+            primaryClassText: ownClassText || inheritedClassText,
+            teacherDisplay: ownTeacher || inheritedTeacher
+          });
+        }
+      }
+
+      for (const b of tableBlocks) {
+        const capInfo = checkBlockCapacity(b.rows);
+        const fullText = `${b.inheritedText} ${b.ownText} ${b.extraText}`.trim();
+        const identity = extractClassIdentity(b.primaryClassText, fullText);
+        allBlocks.push({
+          ...b,
+          identity,
+          thPriority: getPracticePriority(fullText),
+          isFull: capInfo.full,
+          capacityText: capInfo.ratio,
+          remainingSeats: capInfo.remaining,
+          fullText,
+          signature: `${identity.displayCode || ''}|${fullText.slice(0, 120)}`
+        });
+      }
+    }
+
+    return allBlocks;
+  }
+
+  // Tìm đúng dòng học phần trên cột Học phần / Mã HP (chống bắt nhầm cột điều kiện tiên quyết)
+  function findBestCourseRowInCatalog(courseKey) {
+    const tables = findCatalogTables();
+    let best = null;
+
+    for (const tbl of tables) {
+      const headers = getTableHeaders(tbl);
+      const courseColIdx = headers.findIndex((h) => h === 'học phần' || h.includes('tên học phần') || h.includes('học phần'));
+      const codeColIdx = headers.findIndex((h) => h.includes('mã học phần') || h === 'mã hp' || h === 'mã');
+
+      const rows = Array.from(tbl.querySelectorAll('tbody tr'))
+        .filter((r) => isVisible(r) && !r.querySelector('td[colspan]'));
+
+      for (const r of rows) {
+        const cells = Array.from(r.children).filter((c) => c.tagName === 'TD');
+        if (cells.length === 0) continue;
+
+        let score = 0;
+        if (courseColIdx >= 0 && cells[courseColIdx]) {
+          score = Math.max(score, scoreCourseMatch(cells[courseColIdx].innerText, courseKey));
+        }
+        if (codeColIdx >= 0 && cells[codeColIdx]) {
+          score = Math.max(score, scoreCourseMatch(cells[codeColIdx].innerText, courseKey));
+        }
+        if (courseColIdx < 0 && codeColIdx < 0) {
+          score = Math.max(score, scoreCourseMatch(cells[0].innerText, courseKey));
+        }
+
+        if (score >= 45 && (!best || score > best.score)) {
+          best = {
+            row: r,
+            score,
+            label: (cells[courseColIdx] || cells[0]).innerText.replace(/\s+/g, ' ').trim()
+          };
+        }
+      }
+    }
+
+    return best;
+  }
+
+  function scanCatalogCourseNames() {
+    const names = new Set();
+    for (const tbl of findCatalogTables()) {
+      const headers = getTableHeaders(tbl);
+      const courseColIdx = headers.findIndex((h) => h === 'học phần' || h.includes('học phần'));
+      if (courseColIdx < 0) continue;
+      const rows = Array.from(tbl.querySelectorAll('tbody tr'))
+        .filter((r) => isVisible(r) && !r.querySelector('td[colspan]'));
+      for (const r of rows) {
+        const cells = Array.from(r.children).filter((c) => c.tagName === 'TD');
+        const txt = (cells[courseColIdx]?.innerText || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length >= 2) names.add(txt);
+      }
+    }
+    return Array.from(names);
+  }
+
+  // Xác minh khung chọn lớp đang mở THUỘC ĐÚNG MÔN đang đăng ký (chống đọc nhầm DOM cũ / nhảy môn)
+  function filterBlocksForCourse(blocks, scopeContainer, courseKeys) {
+    const keys = (Array.isArray(courseKeys) ? courseKeys : [courseKeys]).filter(Boolean);
+    const maxScore = (text) => Math.max(0, ...keys.map((k) => scoreCourseMatch(text, k)));
+
+    const matchedBlocks = blocks.filter((b) =>
+      maxScore(b.primaryClassText) >= 45 || maxScore(b.fullText) >= 60
+    );
+
+    if (matchedBlocks.length > 0) {
+      return { ok: true, blocks: matchedBlocks };
+    }
+
+    const headerEls = Array.from(scopeContainer.querySelectorAll('.modal-title, h1, h2, h3, h4, h5, .card-title, .card-label'))
+      .filter((el) => isVisible(el));
+    const headerText = headerEls.map((el) => el.innerText).join(' ');
+    if (headerText && maxScore(headerText) >= 45) {
+      return { ok: true, blocks };
+    }
+
+    const looksLikeAnotherNamedCourse = blocks.length > 0 && blocks.every((b) => {
+      const m = (b.primaryClassText || '').match(/^([^(]{5,})\([^)]+\)/);
+      return Boolean(m) && maxScore(m[1]) < 45;
+    });
+
+    if (looksLikeAnotherNamedCourse) {
+      return {
+        ok: false,
+        blocks: [],
+        reason: `Khung lớp đang mở thuộc môn khác (${blocks[0].primaryClassText.slice(0, 45)}), chặn để không nhảy môn!`
+      };
+    }
+
+    return { ok: true, blocks };
+  }
+
+  function isCourseInRegisteredTable(item, matchedLabel = '', requireExactMatch = false) {
+    const regTable = findRegisteredTable();
+    if (!regTable) return false;
+
+    const { specs, teachers } = getItemSpecsAndTeachers(item);
+    const keys = [item.courseKey, matchedLabel].filter(Boolean);
+    const blocks = extractLogicalRows(regTable);
+
+    return blocks.some((b) => {
+      const courseScore = Math.max(
+        ...keys.map((k) => Math.max(scoreCourseMatch(b.primaryClassText, k), scoreCourseMatch(b.fullText, k)))
+      );
+      if (courseScore < 45) return false;
+      if (!requireExactMatch) return true;
+
+      const specOk = specs.length === 0 || specs.some((sp) => scoreBlockExactSpec(b, sp) > 0);
+      const teacherOk = teachers.length === 0 || findMatchedTeacherIndex(b.fullText, teachers) >= 0;
+      return specOk && teacherOk;
+    });
+  }
+
+  async function clickShowAllIfNeeded() {
+    if (state.clickedShowAll) return false;
+    const btn = Array.from(document.querySelectorAll('button, a.btn'))
+      .find((b) => isOutsidePanel(b) && isVisible(b) && norm(b.innerText).includes('hiển thị toàn bộ'));
+    if (!btn) return false;
+
+    log('Đang bấm "Hiển thị toàn bộ" để mở các học kỳ khác...', 'info');
+    safeClick(btn);
+    state.clickedShowAll = true;
+    await sleep(CONFIG.stepDelayMs);
+    await waitUntilIdle(5000);
+    refreshCatalogSuggestions();
+    return true;
+  }
+
+  async function handleConfirmAndFeedback() {
+    await sleep(300);
+
+    const swalConfirm = document.querySelector('.swal2-popup .swal2-confirm');
+    if (swalConfirm && isVisible(swalConfirm)) {
+      const swalText = norm(document.querySelector('.swal2-popup')?.innerText || '');
+      safeClick(swalConfirm);
+      await sleep(320);
+      await waitUntilIdle(4000);
+      return swalText;
+    }
+
+    const toasts = Array.from(document.querySelectorAll(CONFIG.toastSelectors))
+      .filter((el) => isOutsidePanel(el) && isVisible(el));
+    if (toasts.length > 0) {
+      return norm(toasts[toasts.length - 1].innerText);
+    }
+
+    return '';
+  }
+
+  // Đóng sạch khung lớp cũ & đợi bảng CTĐT quay lại trước khi xử lý môn kế tiếp
+  async function returnToCatalogAndWait(scope) {
+    if (scope && scope.type === 'overlay' && scope.container.isConnected && isVisible(scope.container)) {
+      const closeBtn = Array.from(scope.container.querySelectorAll('button, a'))
+        .find((b) => isVisible(b) && (
+          b.classList.contains('close') ||
+          b.getAttribute('data-dismiss') === 'modal' ||
+          b.getAttribute('data-bs-dismiss') === 'modal' ||
+          ['đóng', 'hủy', 'quay lại', 'x', '×'].includes(norm(b.innerText))
+        ));
+      if (closeBtn) {
+        safeClick(closeBtn);
+        await waitForDomCondition(() => !findActiveOverlay(), 4000);
+      }
+    }
+
+    if (findCatalogTables().length === 0) {
+      const backBtn = Array.from(document.querySelectorAll('a, button'))
+        .find((b) => isOutsidePanel(b) && isVisible(b) && ['quay lại', 'trở lại', 'danh sách học phần'].some((k) => norm(b.innerText).includes(k)));
+      if (backBtn) {
+        safeClick(backBtn);
+        await waitForDomCondition(() => findCatalogTables().length > 0, 5000);
+      }
+    }
+
+    await waitUntilIdle(4000);
+    await sleep(280);
+  }
+
+  // ================= 7. CHỌN LỚP (KHÓA NHÓM TH CÙNG LỚP + ƯU TIÊN TH1 CỦA v6.9) =================
+  async function selectClassInScope(scope, item, verifiedKeys) {
+    const rawBlocks = extractLogicalRows(scope.container);
+    const verified = filterBlocksForCourse(rawBlocks, scope.container, verifiedKeys);
+    if (!verified.ok) {
+      return { ok: false, reason: verified.reason, wrongCourse: true };
+    }
+
+    const allBlocks = verified.blocks;
+    const { specs, teachers } = getItemSpecsAndTeachers(item);
+    const concreteSpecs = specs.filter((s) => !s.isWildcard);
+    const hasExplicitSpecs = concreteSpecs.length > 0;
+    const hasWildcardSpec = specs.some((s) => s.isWildcard);
+    const hasTeachers = teachers.length > 0;
+    const onlyTeacher = hasTeachers && !hasExplicitSpecs;
+
+    const eligible = [];
+    for (const block of allBlocks) {
+      if (item.excludedSignatures.has(block.signature)) continue;
+      if (state.settings.skipFullClasses && block.isFull) continue;
+      const btn = findButtonInRows(block.rows, ['đăng ký', 'chọn', 'lưu'], ['hủy', 'đóng', 'quay lại']);
+      if (!btn) continue;
+      eligible.push({ block, btn, thPriority: block.thPriority });
+    }
+
+    if (eligible.length === 0) {
+      return { ok: false, reason: 'Tất cả lớp trong bảng đều đã đầy hoặc bị loại do trùng lịch.' };
+    }
+
+    const pickBest = (candidates) => {
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => {
+        if (a.specIdx !== b.specIdx) return a.specIdx - b.specIdx;
+        if (a.teacherIdx !== b.teacherIdx) return a.teacherIdx - b.teacherIdx;
+        if (b.specScore !== a.specScore) return b.specScore - a.specScore;
+        if (b.entry.thPriority !== a.entry.thPriority) return b.entry.thPriority - a.entry.thPriority;
+        return b.entry.block.remainingSeats - a.entry.block.remainingSeats;
+      });
+      return candidates[0];
+    };
+
+    let chosen = null;
+    let tierNote = '';
+
+    // TẦNG 1: Khớp CHÍNH XÁC lớp ưu tiên + Giảng viên ưu tiên (nếu chỉ ghi GV -> ưu tiên TH1 > TH khác)
+    const tier1 = [];
+    for (const entry of eligible) {
+      const tIdx = hasTeachers ? findMatchedTeacherIndex(entry.block.fullText, teachers) : 0;
+      if (hasTeachers && tIdx < 0) continue;
+
+      if (hasExplicitSpecs) {
+        for (let sIdx = 0; sIdx < concreteSpecs.length; sIdx++) {
+          const score = scoreBlockExactSpec(entry.block, concreteSpecs[sIdx]);
+          if (score > 0) {
+            tier1.push({ entry, specIdx: sIdx, teacherIdx: tIdx, specScore: score });
+            break;
+          }
+        }
+      } else {
+        tier1.push({ entry, specIdx: 0, teacherIdx: tIdx, specScore: 10 });
+      }
+    }
+    chosen = pickBest(tier1);
+    if (chosen) {
+      if (onlyTeacher) {
+        tierNote = chosen.entry.thPriority === 3
+          ? 'khớp Giảng viên (ưu tiên TH1)'
+          : (chosen.entry.thPriority === 2 ? 'khớp Giảng viên (ưu tiên lớp TH)' : 'khớp Giảng viên');
+      } else {
+        tierNote = hasExplicitSpecs && hasTeachers
+          ? 'khớp đúng Lớp + GV'
+          : (hasExplicitSpecs ? 'khớp đúng Lớp ưu tiên' : 'lớp còn chỗ');
+      }
+    }
+
+    // TẦNG 2 (KHÓA CÙNG LỚP): Cùng lớp lý thuyết (vd: N01.TH2 đầy -> N01.TH1 / N01.TH3) + đúng GV
+    if (!chosen && state.settings.sameLecturePracticeFallback && hasExplicitSpecs) {
+      const tier2 = [];
+      for (const entry of eligible) {
+        const tIdx = hasTeachers ? findMatchedTeacherIndex(entry.block.fullText, teachers) : 0;
+        if (hasTeachers && tIdx < 0) continue;
+
+        for (let sIdx = 0; sIdx < concreteSpecs.length; sIdx++) {
+          if (matchesSameLecturePractice(entry.block, concreteSpecs[sIdx])) {
+            tier2.push({ entry, specIdx: sIdx, teacherIdx: tIdx, specScore: 85 });
+            break;
+          }
+        }
+      }
+      chosen = pickBest(tier2);
+      if (chosen) {
+        tierNote = hasTeachers
+          ? 'đổi nhóm TH cùng lớp (đúng GV)'
+          : 'đổi nhóm TH khác cùng lớp còn chỗ';
+      }
+    }
+
+    // TẦNG 3: GV ưu tiên hết chỗ -> giữ đúng Lớp ưu tiên (GV khác)
+    if (!chosen && hasExplicitSpecs && hasTeachers) {
+      const tier3 = [];
+      for (const entry of eligible) {
+        for (let sIdx = 0; sIdx < concreteSpecs.length; sIdx++) {
+          const score = scoreBlockExactSpec(entry.block, concreteSpecs[sIdx]);
+          if (score > 0) {
+            tier3.push({ entry, specIdx: sIdx, teacherIdx: 999, specScore: score });
+            break;
+          }
+        }
+      }
+      chosen = pickBest(tier3);
+      if (chosen) tierNote = 'GV ưu tiên hết chỗ -> giữ đúng Lớp ưu tiên';
+    }
+
+    // TẦNG 4 (KHÓA CÙNG LỚP): Nhóm TH khác cùng lớp lý thuyết với GV khác (KHÔNG nhảy lớp N khác)
+    if (!chosen && state.settings.sameLecturePracticeFallback && hasExplicitSpecs && hasTeachers) {
+      const tier4 = [];
+      for (const entry of eligible) {
+        for (let sIdx = 0; sIdx < concreteSpecs.length; sIdx++) {
+          if (matchesSameLecturePractice(entry.block, concreteSpecs[sIdx])) {
+            tier4.push({ entry, specIdx: sIdx, teacherIdx: 999, specScore: 80 });
+            break;
+          }
+        }
+      }
+      chosen = pickBest(tier4);
+      if (chosen) tierNote = 'đổi nhóm TH cùng lớp (GV khác)';
+    }
+
+    // TẦNG 5 & 6: Chỉ nhảy sang lớp N khác (N02, N03...) nếu người dùng BẬT tùy chọn hoặc nhập "*"
+    const allowJumpOtherLecture = state.settings.fallbackOtherLecture || hasWildcardSpec || (!hasExplicitSpecs && !hasTeachers);
+
+    if (!chosen && allowJumpOtherLecture && hasTeachers) {
+      const tier5 = [];
+      for (const entry of eligible) {
+        const tIdx = findMatchedTeacherIndex(entry.block.fullText, teachers);
+        if (tIdx >= 0) {
+          tier5.push({ entry, specIdx: 999, teacherIdx: tIdx, specScore: 10 });
+        }
+      }
+      chosen = pickBest(tier5);
+      if (chosen) tierNote = 'lớp gốc hết chỗ -> nhảy sang lớp khác cùng GV';
+    }
+
+    if (!chosen && allowJumpOtherLecture) {
+      const tier6 = eligible.map((entry) => ({ entry, specIdx: 999, teacherIdx: 999, specScore: 1 }));
+      chosen = pickBest(tier6);
+      if (chosen) tierNote = 'lớp gốc hết sạch -> nhảy sang lớp khác còn chỗ';
+    }
+
+    if (chosen) {
+      const label = extractShortLabel(chosen.entry.block);
+      log(`Chọn (${tierNote}): ${item.courseKey} → ${label}`, 'info');
+      safeClick(chosen.entry.btn);
+      await sleep(CONFIG.stepDelayMs);
+      await waitUntilIdle(5000);
+      return {
+        ok: true,
+        label,
+        clickedEl: chosen.entry.btn,
+        signature: chosen.entry.block.signature
+      };
+    }
+
+    // Luồng 2 bước (nếu giao diện yêu cầu bấm lớp N01 trước mới hiện TH1/TH2/TH3)
+    for (const spec of concreteSpecs) {
+      if (!spec.lecture) continue;
+      const lecRow = allBlocks.find((b) => b.identity.lecture === spec.lecture && !b.identity.hasPractice);
+      if (!lecRow) continue;
+      const lecBtn = findButtonInRows(lecRow.rows, ['chọn', 'xem', 'thực hành', 'đăng ký'], ['hủy', 'đóng']);
+      if (!lecBtn) continue;
+
+      log(`Mở lớp ${spec.lecture.toUpperCase()} để chọn nhóm thực hành...`, 'info');
+      safeClick(lecBtn);
+      await sleep(CONFIG.stepDelayMs);
+      await waitUntilIdle(5000);
+
+      const subFound = await waitForDomCondition(() => {
+        const curScope = findClassSelectionScope() || scope;
+        const subBlocks = extractLogicalRows(curScope.container).filter((sb) => {
+          if (item.excludedSignatures.has(sb.signature)) return false;
+          if (state.settings.skipFullClasses && sb.isFull) return false;
+          return Boolean(findButtonInRows(sb.rows, ['đăng ký', 'chọn', 'lưu'], ['hủy', 'đóng', 'quay lại']));
+        });
+
+        let target = spec.practice
+          ? subBlocks.find((sb) => sb.identity.practice === spec.practice)
+          : null;
+        if (!target && state.settings.sameLecturePracticeFallback) {
+          target = subBlocks
+            .filter((sb) => sb.identity.hasPractice && (!sb.identity.lecture || sb.identity.lecture === spec.lecture))
+            .sort((a, b) => (b.thPriority - a.thPriority) || (b.remainingSeats - a.remainingSeats))[0];
+        }
+        if (!target) return null;
+        const pBtn = findButtonInRows(target.rows, ['đăng ký', 'chọn', 'lưu'], ['hủy', 'đóng', 'quay lại']);
+        return pBtn ? { btn: pBtn, block: target } : null;
+      }, 3500);
+
+      if (subFound) {
+        const label = extractShortLabel(subFound.block);
+        log(`Chọn nhóm TH: ${item.courseKey} → ${label}`, 'info');
+        safeClick(subFound.btn);
+        await sleep(CONFIG.stepDelayMs);
+        await waitUntilIdle(5000);
+        return { ok: true, label, clickedEl: subFound.btn, signature: subFound.block.signature };
+      }
+    }
+
+    const lectureHint = concreteSpecs.map((s) => s.lecture.toUpperCase()).filter(Boolean).join(', ');
+    const reason = lectureHint && !state.settings.fallbackOtherLecture
+      ? `Các nhóm TH thuộc ${lectureHint} đã đầy/trùng lịch (đang khóa không nhảy sang lớp khác).`
+      : 'Không còn lớp phù hợp nào trống.';
+    return { ok: false, reason };
+  }
+
+  // ================= 8. LUỒNG XỬ LÝ TỪNG MÔN =================
+  function updateItemStatus(item, status, statusText) {
+    item.status = status;
+    item.statusText = statusText;
+    renderQueueList();
+  }
+
+  async function processItem(item) {
+    // Luôn dọn sạch overlay cũ trước khi tìm môn tiếp theo
+    if (findActiveOverlay() || findCatalogTables().length === 0) {
+      await returnToCatalogAndWait(findClassSelectionScope());
+      if (findCatalogTables().length === 0) {
+        updateItemStatus(item, 'warn', 'Chưa thấy bảng CTĐT');
+        log('Không thấy bảng danh sách học phần.', 'warn');
+        return 'retry';
+      }
+    }
+
+    if (isCourseInRegisteredTable(item, '', state.settings.allowChangeSchedule)) {
+      updateItemStatus(item, 'done', 'Đã đăng ký sẵn');
+      log(`Đã đăng ký sẵn: ${item.courseKey}`, 'success');
+      return 'done';
+    }
+
+    updateItemStatus(item, 'running', 'Đang tìm môn...');
+
+    let matched = findBestCourseRowInCatalog(item.courseKey);
+    if (!matched) {
+      const expanded = await clickShowAllIfNeeded();
+      if (expanded) {
+        matched = await waitForDomCondition(() => findBestCourseRowInCatalog(item.courseKey), 4000);
+      }
+    }
+
+    if (!matched) {
+      updateItemStatus(item, 'warn', 'Không tìm thấy môn');
+      log(`Không tìm thấy học phần "${item.courseKey}" trong bảng CTĐT.`, 'warn');
+      return 'retry';
+    }
+
+    const verifiedKeys = [item.courseKey, matched.label].filter(Boolean);
+
+    if (isCourseInRegisteredTable(item, matched.label, state.settings.allowChangeSchedule)) {
+      updateItemStatus(item, 'done', 'Đã đăng ký sẵn');
+      log(`Đã đăng ký sẵn: ${matched.label}`, 'success');
+      return 'done';
+    }
+
+    let openBtn = findButtonInRow(matched.row, ['đăng ký'], ['hủy']);
+    if (!openBtn) {
+      const changeBtn = findButtonInRow(matched.row, ['đổi lịch'], ['hủy']);
+      if (changeBtn) {
+        if (!state.settings.allowChangeSchedule) {
+          updateItemStatus(item, 'done', 'Đã ĐK (có Đổi lịch)');
+          log(`Môn "${matched.label}" đã đăng ký -> bỏ qua.`, 'success');
+          return 'done';
+        }
+        openBtn = changeBtn;
+      } else {
+        updateItemStatus(item, 'warn', 'Chưa có nút ĐK');
+        log(`Môn "${matched.label}" không có nút Đăng ký khả dụng.`, 'warn');
+        return 'retry';
+      }
+    }
+
+    updateItemStatus(item, 'running', 'Đang mở DS lớp...');
+    log(`Mở DS lớp của "${matched.label}" (khớp ${matched.score}đ)...`, 'info');
+    safeClick(openBtn);
+    await sleep(CONFIG.stepDelayMs);
+    await waitUntilIdle(5000);
+
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      if (!state.running || isBlazorBlocked()) {
+        updateItemStatus(item, 'pending', 'Tạm dừng');
+        return 'retry';
+      }
+
+      // Chờ khung lớp mở ra VÀ phải khớp đúng môn vừa bấm (tránh đọc nhầm bảng cũ của môn trước)
+      const scope = await waitForDomCondition(() => {
+        const s = findClassSelectionScope();
+        if (!s) return null;
+        const rows = extractLogicalRows(s.container);
+        if (rows.length === 0) return null;
+        const check = filterBlocksForCourse(rows, s.container, verifiedKeys);
+        return check.ok ? s : null;
+      }, CONFIG.domWaitTimeoutMs);
+
+      if (!scope) {
+        const fallbackScope = findClassSelectionScope();
+        const fb = await handleConfirmAndFeedback();
+        if (fb) log(`Phản hồi: ${fb.slice(0, 100)}`, 'info');
+        updateItemStatus(item, 'warn', 'DS lớp chưa khớp môn');
+        log(`Không thấy danh sách lớp khớp "${matched.label}" mở ra.`, 'warn');
+        if (fallbackScope) await returnToCatalogAndWait(fallbackScope);
+        return 'retry';
+      }
+
+      const picked = await selectClassInScope(scope, item, verifiedKeys);
+      if (!picked.ok) {
+        updateItemStatus(item, 'warn', picked.wrongCourse ? 'Khung lớp sai môn' : 'Hết chỗ phù hợp');
+        log(`"${item.courseKey}": ${picked.reason}`, 'error');
+        await returnToCatalogAndWait(scope);
+        return 'retry';
+      }
+
+      if (picked.clickedEl && (picked.clickedEl.type === 'radio' || picked.clickedEl.type === 'checkbox')) {
+        const currentScope = findClassSelectionScope() || scope;
+        const submitBtn = Array.from(currentScope.container.querySelectorAll('button, a.btn'))
+          .find((b) => isVisible(b) && ['đăng ký', 'lưu', 'xác nhận'].some((k) => norm(b.innerText).includes(k)) && !norm(b.innerText).includes('hủy'));
+        if (submitBtn) {
+          safeClick(submitBtn);
+          await sleep(CONFIG.stepDelayMs);
+          await waitUntilIdle(5000);
+        }
+      }
+
+      const feedback = await handleConfirmAndFeedback();
+      if (feedback) {
+        if (feedback.includes('vượt quá') || feedback.includes('tiên quyết')) {
+          updateItemStatus(item, 'fatal', feedback.slice(0, 36));
+          log(`Dừng "${item.courseKey}": ${feedback.slice(0, 110)}`, 'error');
+          await returnToCatalogAndWait(scope);
+          return 'fatal';
+        }
+        if (feedback.includes('trùng lịch')) {
+          item.excludedSignatures.add(picked.signature);
+          updateItemStatus(item, 'running', 'Trùng lịch, thử nhóm khác...');
+          log(`${picked.label} bị TRÙNG LỊCH -> loại và thử nhóm TH cùng lớp kế tiếp...`, 'warn');
+          if (!findClassSelectionScope()) {
+            await returnToCatalogAndWait(scope);
+            return 'retry';
+          }
+          continue;
+        }
+        if (feedback.includes('đầy') || feedback.includes('hết chỗ') || feedback.includes('không thành công')) {
+          item.excludedSignatures.add(picked.signature);
+          updateItemStatus(item, 'running', 'Vừa đầy, thử nhóm khác...');
+          log(`${picked.label} vừa hết chỗ -> thử nhóm TH cùng lớp kế tiếp...`, 'warn');
+          if (!findClassSelectionScope()) {
+            await returnToCatalogAndWait(scope);
+            return 'retry';
+          }
+          continue;
+        }
+        if (feedback.includes('thành công')) {
+          updateItemStatus(item, 'done', `Đã ĐK: ${picked.label.split(' ')[0]}`);
+          log(`Thành công: ${item.courseKey} → ${picked.label}`, 'success');
+          await returnToCatalogAndWait(scope);
+          return 'done';
+        }
+      }
+
+      await returnToCatalogAndWait(scope);
+
+      if (isCourseInRegisteredTable(item, matched.label, false)) {
+        updateItemStatus(item, 'done', `Đã ĐK: ${picked.label.split(' ')[0]}`);
+        log(`Xác nhận đã vào Bảng Đã ĐK: ${item.courseKey} (${picked.label})`, 'success');
+        return 'done';
+      }
+
+      updateItemStatus(item, 'warn', 'Chờ xác nhận lại');
+      log(`Đã gửi lệnh ${item.courseKey} (${picked.label}), kiểm tra lại ở vòng sau.`, 'warn');
+      return 'retry';
+    }
+
+    await returnToCatalogAndWait(findClassSelectionScope());
+    updateItemStatus(item, 'warn', 'Đã thử hết nhóm khả dụng');
+    return 'retry';
+  }
+
+  async function runQueue() {
+    if (state.items.length === 0) {
+      log('Hãy thêm ít nhất 1 học phần vào danh sách trước khi chạy.', 'error');
+      return;
+    }
+
+    for (const it of state.items) {
+      if (it.status !== 'done' && it.status !== 'fatal') {
+        it.status = 'pending';
+        it.statusText = 'Chờ xử lý';
+      }
+    }
+    renderQueueList();
+
+    state.clickedShowAll = false;
+    setRunning(true);
+    log(`Bắt đầu chạy ${state.items.filter((i) => i.status === 'pending').length} môn (Khóa TH cùng lớp: ${state.settings.sameLecturePracticeFallback ? 'BẬT' : 'TẮT'} · Nhảy lớp khác: ${state.settings.fallbackOtherLecture ? 'BẬT' : 'TẮT'})`, 'info');
+
+    while (state.running) {
+      const blocked = isBlazorBlocked();
+      if (blocked) {
+        log(blocked, 'warn');
+        await sleep(2000);
+        continue;
+      }
+
+      const pending = state.items.filter((i) => i.status === 'pending' || i.status === 'warn');
+      if (pending.length === 0) {
+        log('Hoàn tất toàn bộ danh sách!', 'success');
+        break;
+      }
+
+      for (const item of pending) {
+        if (!state.running || isBlazorBlocked()) break;
+        try {
+          await processItem(item);
+        } catch (err) {
+          updateItemStatus(item, 'warn', 'Lỗi thao tác');
+          log(`Lỗi ở ${item.courseKey}: ${err.message}`, 'error');
+          await returnToCatalogAndWait(findClassSelectionScope());
+        }
+        await sleep(CONFIG.stepDelayMs);
+      }
+
+      if (state.running && state.items.some((i) => i.status === 'pending' || i.status === 'warn')) {
+        log(`Chờ ${CONFIG.retryRoundDelayMs / 1000}s để quét lại các môn còn thiếu...`, 'info');
+        await sleep(CONFIG.retryRoundDelayMs);
+      }
+    }
+
+    setRunning(false);
+  }
+
+  // ================= 9. COPY KHUNG HTML (DEBUG) =================
+  async function copyDomStructure() {
+    const scope = findClassSelectionScope();
+    const root = scope ? scope.container : document;
+    const allTables = getVisibleTables(root);
+
+    const summary = {
+      scope: scope ? `${scope.type.toUpperCase()} (${root.className})` : 'PAGE',
+      url: location.pathname,
+      tableCount: allTables.length,
+      tables: allTables.map((t, idx) => ({
+        tableIndex: idx,
+        headers: getTableHeaders(t),
+        sampleRows: Array.from(t.querySelectorAll('tbody tr')).slice(0, 5).map((r) => r.outerHTML.slice(0, 800))
+      })),
+      lastVisibleButtons: Array.from(root.querySelectorAll('a.btn, button, input[type="checkbox"], input[type="radio"]'))
+        .filter((el) => isOutsidePanel(el) && isVisible(el))
+        .slice(-20)
+        .map((el) => ({ tag: el.tagName, type: el.type || '', text: norm(el.innerText), className: el.className }))
+    };
+
+    await navigator.clipboard.writeText(JSON.stringify(summary, null, 2));
+    log(`Đã copy cấu trúc (${summary.scope}, ${summary.tableCount} bảng) vào Clipboard!`, 'success');
+  }
+
+  // ================= 10. GIAO DIỆN HIỆN ĐẠI (THẺ MÔN + TABS + KÉO THẢ MỌI TRẠNG THÁI) =================
+  function injectStyles() {
+    if (document.getElementById('vmu-v7-style')) return;
+    const style = document.createElement('style');
+    style.id = 'vmu-v7-style';
+    style.textContent = `
+      #vmu-app-root {
+        position: fixed; bottom: 18px; right: 18px; z-index: 999999;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        color: #f1f5f9; font-size: 12.5px; line-height: 1.4;
+      }
+      #vmu-app-root * { box-sizing: border-box; }
+      .vmu-panel {
+        width: 412px; max-height: 86vh; display: flex; flex-direction: column;
+        background: rgba(15, 23, 42, 0.96); backdrop-filter: blur(12px);
+        border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 14px;
+        box-shadow: 0 20px 45px rgba(2, 6, 23, 0.65); overflow: hidden;
+      }
+      .vmu-header {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 11px 14px; cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none;
+        background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      .vmu-brand { display: flex; align-items: center; gap: 9px; }
+      .vmu-logo {
+        width: 26px; height: 26px; border-radius: 8px; display: flex; align-items: center; justify-content: center;
+        background: linear-gradient(135deg, #0ea5e9, #6366f1); font-weight: 800; font-size: 12px; color: #fff;
+      }
+      .vmu-title { font-weight: 700; font-size: 13px; color: #f8fafc; letter-spacing: 0.2px; }
+      .vmu-sub { font-size: 10.5px; color: #94a3b8; }
+      .vmu-hdr-right { display: flex; align-items: center; gap: 8px; }
+      .vmu-pill-health {
+        font-size: 10.5px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+        background: rgba(74, 222, 128, 0.14); color: #4ade80; border: 1px solid rgba(74, 222, 128, 0.28);
+      }
+      .vmu-pill-health.warn {
+        background: rgba(250, 204, 21, 0.14); color: #facc15; border-color: rgba(250, 204, 21, 0.3);
+      }
+      .vmu-icon-btn {
+        width: 25px; height: 25px; border-radius: 7px; border: 1px solid rgba(148,163,184,0.2);
+        background: rgba(30, 41, 59, 0.75); color: #cbd5e1; cursor: pointer;
+        display: flex; align-items: center; justify-content: center; font-size: 14px; transition: 0.15s;
+      }
+      .vmu-icon-btn:hover { background: #334155; color: #fff; }
+      .vmu-tabs {
+        display: flex; background: #0b1222; padding: 4px; gap: 4px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      }
+      .vmu-tab {
+        flex: 1; border: none; background: transparent; color: #94a3b8; font-weight: 600;
+        font-size: 12px; padding: 7px 6px; border-radius: 8px; cursor: pointer; transition: 0.15s;
+      }
+      .vmu-tab:hover { color: #e2e8f0; background: rgba(255,255,255,0.04); }
+      .vmu-tab.active { background: #1e293b; color: #38bdf8; box-shadow: inset 0 0 0 1px rgba(56,189,248,0.25); }
+      .vmu-tab-badge {
+        display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 99px;
+        font-size: 10px; background: #334155; color: #e2e8f0;
+      }
+      .vmu-tab.active .vmu-tab-badge { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+      .vmu-body { padding: 12px; overflow-y: auto; flex: 1; }
+      .vmu-form {
+        background: rgba(30, 41, 59, 0.55); border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 10px; padding: 10px; margin-bottom: 10px;
+      }
+      .vmu-field-row { display: flex; gap: 6px; margin-top: 6px; }
+      .vmu-input {
+        width: 100%; background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+        border-radius: 7px; padding: 7px 9px; font-size: 12px; outline: none; transition: 0.15s;
+      }
+      .vmu-input:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56,189,248,0.18); }
+      .vmu-input::placeholder { color: #64748b; }
+      .vmu-form-actions { display: flex; gap: 6px; margin-top: 8px; }
+      .vmu-btn {
+        border: none; border-radius: 8px; padding: 8px 10px; font-weight: 600; font-size: 12px;
+        cursor: pointer; transition: 0.15s; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      }
+      .vmu-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+      .vmu-btn-primary { background: linear-gradient(135deg, #0ea5e9, #4f46e5); color: #fff; }
+      .vmu-btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+      .vmu-btn-danger { background: #dc2626; color: #fff; }
+      .vmu-btn-danger:hover:not(:disabled) { background: #ef4444; }
+      .vmu-btn-soft { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
+      .vmu-btn-soft:hover:not(:disabled) { background: #334155; color: #fff; }
+      .vmu-list { display: flex; flex-direction: column; gap: 7px; max-height: 230px; overflow-y: auto; padding-right: 2px; }
+      .vmu-empty {
+        text-align: center; padding: 18px 10px; color: #64748b;
+        border: 1px dashed #334155; border-radius: 10px; font-size: 12px;
+      }
+      .vmu-card {
+        background: #1e293b; border: 1px solid rgba(148,163,184,0.16); border-radius: 9px;
+        padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; transition: 0.15s;
+      }
+      .vmu-card.running { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,0.3); }
+      .vmu-card.done { border-color: rgba(74,222,128,0.35); background: rgba(20, 83, 45, 0.22); }
+      .vmu-card.fatal { border-color: rgba(248,113,113,0.4); background: rgba(127, 29, 29, 0.22); }
+      .vmu-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+      .vmu-card-title { font-weight: 700; color: #f8fafc; font-size: 12.5px; word-break: break-word; }
+      .vmu-card-tools { display: flex; gap: 3px; flex-shrink: 0; }
+      .vmu-mini-btn {
+        width: 21px; height: 21px; border: none; border-radius: 5px; background: rgba(15,23,42,0.65);
+        color: #94a3b8; cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center;
+      }
+      .vmu-mini-btn:hover { background: #334155; color: #fff; }
+      .vmu-mini-btn.del:hover { background: #dc2626; color: #fff; }
+      .vmu-badges { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+      .vmu-badge { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; font-weight: 600; }
+      .vmu-badge-class { background: rgba(14,165,233,0.16); color: #7dd3fc; border: 1px solid rgba(14,165,233,0.3); }
+      .vmu-badge-gv { background: rgba(168,85,247,0.16); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.3); }
+      .vmu-badge-status { margin-left: auto; font-size: 10.5px; padding: 2px 7px; border-radius: 99px; }
+      .st-pending { background: rgba(148,163,184,0.15); color: #cbd5e1; }
+      .st-running { background: rgba(56,189,248,0.2); color: #38bdf8; }
+      .st-done { background: rgba(74,222,128,0.2); color: #4ade80; }
+      .st-warn { background: rgba(250,204,21,0.2); color: #facc15; }
+      .st-fatal { background: rgba(248,113,113,0.2); color: #f87171; }
+      .vmu-footer {
+        padding: 10px 12px; background: #0b1222; border-top: 1px solid rgba(148,163,184,0.14);
+        display: flex; flex-direction: column; gap: 7px;
+      }
+      .vmu-footer-btns { display: flex; gap: 7px; }
+      .vmu-last-log {
+        font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: #94a3b8;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .vmu-setting-item {
+        display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        padding: 9px 10px; background: #1e293b; border: 1px solid rgba(148,163,184,0.15);
+        border-radius: 9px; margin-bottom: 7px; cursor: pointer;
+      }
+      .vmu-setting-title { font-weight: 600; color: #f1f5f9; font-size: 12px; }
+      .vmu-setting-desc { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+      .vmu-switch { position: relative; width: 36px; height: 20px; flex-shrink: 0; }
+      .vmu-switch input { opacity: 0; width: 0; height: 0; }
+      .vmu-slider { position: absolute; inset: 0; background: #475569; border-radius: 99px; transition: 0.2s; }
+      .vmu-slider:before {
+        content: ""; position: absolute; width: 14px; height: 14px; left: 3px; top: 3px;
+        background: #fff; border-radius: 50%; transition: 0.2s;
+      }
+      .vmu-switch input:checked + .vmu-slider { background: #0ea5e9; }
+      .vmu-switch input:checked + .vmu-slider:before { transform: translateX(16px); }
+      .vmu-log-box {
+        height: 295px; overflow-y: auto; background: #020617; border: 1px solid #1e293b;
+        border-radius: 9px; padding: 9px; font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 11px; line-height: 1.5;
+      }
+      .vmu-minimized-pill {
+        display: flex; align-items: center; gap: 8px; padding: 9px 14px 9px 10px; border-radius: 999px;
+        background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(56,189,248,0.4);
+        box-shadow: 0 10px 25px rgba(2,6,23,0.6); color: #f8fafc; font-weight: 600;
+        cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none;
+        white-space: nowrap;
+      }
+      .vmu-drag-grip {
+        color: #64748b; font-size: 12px; letter-spacing: -1px; line-height: 1; padding-right: 1px;
+      }
+      #vmu-app-root.vmu-dragging .vmu-header,
+      #vmu-app-root.vmu-dragging .vmu-minimized-pill {
+        cursor: grabbing !important;
+      }
+      .vmu-bulk-box { margin-top: 8px; display: none; flex-direction: column; gap: 6px; }
+      .vmu-bulk-box.open { display: flex; }
+      .vmu-list::-webkit-scrollbar, .vmu-log-box::-webkit-scrollbar, .vmu-body::-webkit-scrollbar { width: 5px; }
+      .vmu-list::-webkit-scrollbar-thumb, .vmu-log-box::-webkit-scrollbar-thumb, .vmu-body::-webkit-scrollbar-thumb {
+        background: #334155; border-radius: 99px;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function log(msg, type = 'info') {
+    const colors = { info: '#cbd5e1', success: '#4ade80', warn: '#facc15', error: '#f87171' };
+    const ts = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+    const text = `[${ts}] ${msg}`;
+
+    const box = document.getElementById('vmu-log-box');
+    if (box) {
+      const line = document.createElement('div');
+      line.style.color = colors[type] || colors.info;
+      line.textContent = text;
+      box.appendChild(line);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    const lastEl = document.getElementById('vmu-last-log');
+    if (lastEl) {
+      lastEl.style.color = colors[type] || colors.info;
+      lastEl.textContent = text;
+      lastEl.title = text;
+    }
+
+    if (state.activeTab !== 'log') {
+      state.unreadLogs += 1;
+      const badge = document.getElementById('vmu-log-badge');
+      if (badge) {
+        badge.textContent = state.unreadLogs > 99 ? '99+' : String(state.unreadLogs);
+        badge.style.display = 'inline-block';
+      }
+    }
+  }
+
+  function refreshCatalogSuggestions() {
+    const dl = document.getElementById('vmu-catalog-datalist');
+    if (!dl) return;
+    const names = scanCatalogCourseNames();
+    dl.innerHTML = names.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('');
+  }
+
+  function setRunning(val) {
+    state.running = val;
+    const btnRun = document.getElementById('vmu-btn-run');
+    const btnStop = document.getElementById('vmu-btn-stop');
+    if (btnRun) btnRun.disabled = val;
+    if (btnStop) btnStop.disabled = !val;
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll('#vmu-app-root .vmu-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tabName);
+    });
+    document.querySelectorAll('#vmu-app-root .vmu-tab-pane').forEach((p) => {
+      p.style.display = p.dataset.pane === tabName ? 'block' : 'none';
+    });
+    if (tabName === 'log') {
+      state.unreadLogs = 0;
+      const badge = document.getElementById('vmu-log-badge');
+      if (badge) badge.style.display = 'none';
+      const box = document.getElementById('vmu-log-box');
+      if (box) box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function renderQueueList() {
+    const container = document.getElementById('vmu-course-list');
+    const countBadge = document.getElementById('vmu-queue-badge');
+    if (countBadge) countBadge.textContent = String(state.items.length);
+    if (!container) return;
+
+    if (state.items.length === 0) {
+      container.innerHTML = `<div class="vmu-empty">Chưa có học phần nào.<br>Gõ tên môn ở trên (có gợi ý từ bảng web) rồi bấm <b>+ Thêm</b>.</div>`;
+      return;
+    }
+
+    container.innerHTML = state.items.map((it, idx) => {
+      const stClass = `st-${it.status || 'pending'}`;
+      const classLabel = it.classInput ? escapeHtml(it.classInput) : 'Theo GV / bất kỳ';
+      const gvBadge = it.teacherInput
+        ? `<span class="vmu-badge vmu-badge-gv">GV: ${escapeHtml(it.teacherInput)}</span>`
+        : '';
+
+      return `
+        <div class="vmu-card ${it.status}" data-id="${it.id}">
+          <div class="vmu-card-top">
+            <div class="vmu-card-title">${idx + 1}. ${escapeHtml(it.courseKey)}</div>
+            <div class="vmu-card-tools">
+              <button class="vmu-mini-btn" data-act="up" title="Lên trên">↑</button>
+              <button class="vmu-mini-btn" data-act="down" title="Xuống dưới">↓</button>
+              <button class="vmu-mini-btn" data-act="edit" title="Sửa">✎</button>
+              <button class="vmu-mini-btn del" data-act="del" title="Xóa">✕</button>
+            </div>
+          </div>
+          <div class="vmu-badges">
+            <span class="vmu-badge vmu-badge-class">${classLabel}</span>
+            ${gvBadge}
+            <span class="vmu-badge-status ${stClass}">${escapeHtml(it.statusText || 'Chờ xử lý')}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function fillFormForEdit(item) {
+    state.editingId = item ? item.id : null;
+    document.getElementById('vmu-inp-course').value = item ? item.courseKey : '';
+    document.getElementById('vmu-inp-class').value = item ? item.classInput : '';
+    document.getElementById('vmu-inp-teacher').value = item ? item.teacherInput : '';
+    const saveBtn = document.getElementById('vmu-btn-add');
+    const cancelBtn = document.getElementById('vmu-btn-cancel-edit');
+    if (saveBtn) saveBtn.textContent = item ? 'Lưu thay đổi' : '+ Thêm vào danh sách';
+    if (cancelBtn) cancelBtn.style.display = item ? 'inline-flex' : 'none';
+  }
+
+  // Giữ khung giao diện (cả khi thu nhỏ lẫn mở rộng) luôn nằm trọn trong màn hình
+  function clampToViewport(rootEl, shouldSave = false) {
+    if (!rootEl || rootEl.dataset.moved !== '1') return;
+    const rect = rootEl.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+
+    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+    const nx = Math.round(Math.max(8, Math.min(maxLeft, rect.left)));
+    const ny = Math.round(Math.max(8, Math.min(maxTop, rect.top)));
+
+    rootEl.style.left = `${nx}px`;
+    rootEl.style.top = `${ny}px`;
+    rootEl.style.right = 'auto';
+    rootEl.style.bottom = 'auto';
+
+    if (shouldSave) savePosition(nx, ny);
+  }
+
+  // Gắn kéo thả dùng chung cho cả thanh thu nhỏ và thanh tiêu đề mở rộng (phân biệt kéo vs bấm)
+  function attachDraggable(rootEl, handle, onTap = null) {
+    let dragging = false;
+    let didMove = false;
+    let activePointerId = null;
+    let suppressClickUntil = 0;
+    let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+    const DRAG_THRESHOLD = 5;
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target.closest('button')) return;
+
+      suppressClickUntil = 0;
+      dragging = true;
+      didMove = false;
+      activePointerId = e.pointerId;
+
+      const rect = rootEl.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      startLeft = rect.left;
+      startTop = rect.top;
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== activePointerId) return;
+
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (!didMove) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) return;
+        didMove = true;
+        rootEl.dataset.moved = '1';
+        rootEl.classList.add('vmu-dragging');
+        rootEl.style.right = 'auto';
+        rootEl.style.bottom = 'auto';
+      }
+
+      e.preventDefault();
+      const rect = rootEl.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+      const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+      const nx = Math.round(Math.max(8, Math.min(maxLeft, startLeft + dx)));
+      const ny = Math.round(Math.max(8, Math.min(maxTop, startTop + dy)));
+
+      rootEl.style.left = `${nx}px`;
+      rootEl.style.top = `${ny}px`;
+    });
+
+    const endDrag = (e) => {
+      if (!dragging || e.pointerId !== activePointerId) return;
+      dragging = false;
+      activePointerId = null;
+      rootEl.classList.remove('vmu-dragging');
+
+      if (didMove) {
+        suppressClickUntil = Date.now() + 300;
+        const rect = rootEl.getBoundingClientRect();
+        savePosition(Math.round(rect.left), Math.round(rect.top));
+      }
+    };
+
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+
+    if (typeof onTap === 'function') {
+      handle.addEventListener('click', (e) => {
+        if (Date.now() < suppressClickUntil) {
+          suppressClickUntil = 0;
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        onTap(e);
+      });
+    }
+  }
+
+  function mountUI() {
+    if (document.getElementById('vmu-app-root')) return;
+    injectStyles();
+    loadInitialData();
+
+    const root = document.createElement('div');
+    root.id = 'vmu-app-root';
+    root.innerHTML = `
+      <div id="vmu-minimized" class="vmu-minimized-pill" style="display:none;" title="Kéo để di chuyển · Bấm để mở rộng">
+        <span class="vmu-drag-grip" aria-hidden="true">⋮⋮</span>
+        <div class="vmu-logo">V</div>
+        <span>VMU Auto v7.1</span>
+        <span id="vmu-mini-health" class="vmu-pill-health">● OK</span>
+      </div>
+
+      <div id="vmu-main-panel" class="vmu-panel">
+        <div id="vmu-drag-hdr" class="vmu-header" title="Kéo để di chuyển">
+          <div class="vmu-brand">
+            <div class="vmu-logo">V</div>
+            <div>
+              <div class="vmu-title">VMU Blazor Auto ĐKT v7.1</div>
+              <div class="vmu-sub">Khóa TH cùng lớp · Ưu tiên TH1 · Chống nhảy môn</div>
+            </div>
+          </div>
+          <div class="vmu-hdr-right">
+            <span id="vmu-health" class="vmu-pill-health">● Circuit OK</span>
+            <button id="vmu-btn-min" class="vmu-icon-btn" title="Thu gọn">–</button>
+          </div>
+        </div>
+
+        <div class="vmu-tabs">
+          <button class="vmu-tab active" data-tab="queue">Danh sách <span id="vmu-queue-badge" class="vmu-tab-badge">0</span></button>
+          <button class="vmu-tab" data-tab="settings">Cài đặt</button>
+          <button class="vmu-tab" data-tab="log">Nhật ký <span id="vmu-log-badge" class="vmu-tab-badge" style="display:none;">0</span></button>
+        </div>
+
+        <div class="vmu-body">
+          <div class="vmu-tab-pane" data-pane="queue">
+            <div class="vmu-form">
+              <datalist id="vmu-catalog-datalist"></datalist>
+              <input id="vmu-inp-course" class="vmu-input" list="vmu-catalog-datalist" placeholder="Tên hoặc Mã học phần (bấm để chọn từ bảng web)..." />
+              <div class="vmu-field-row">
+                <input id="vmu-inp-class" class="vmu-input" placeholder="Lớp / TH (vd: N01.TH2)" />
+                <input id="vmu-inp-teacher" class="vmu-input" placeholder="Giảng viên (tùy chọn)" />
+              </div>
+              <div class="vmu-form-actions">
+                <button id="vmu-btn-add" class="vmu-btn vmu-btn-primary" style="flex:1;">+ Thêm vào danh sách</button>
+                <button id="vmu-btn-cancel-edit" class="vmu-btn vmu-btn-soft" style="display:none;">Hủy</button>
+                <button id="vmu-btn-bulk-toggle" class="vmu-btn vmu-btn-soft" title="Nhập/Xuất nhanh nhiều dòng">Nhập nhanh</button>
+              </div>
+              <div id="vmu-bulk-box" class="vmu-bulk-box">
+                <textarea id="vmu-bulk-ta" rows="4" class="vmu-input" style="font-family:monospace;" placeholder="Mỗi dòng 1 môn:\nKỹ thuật mạch điện tử | N01.TH2 | Nguyễn Thanh Vân\nTrường điện từ và truyền sóng | | Nguyễn Thanh Vân"></textarea>
+                <div style="display:flex; gap:6px;">
+                  <button id="vmu-btn-bulk-apply" class="vmu-btn vmu-btn-primary" style="flex:1;">Áp dụng danh sách này</button>
+                  <button id="vmu-btn-bulk-close" class="vmu-btn vmu-btn-soft">Đóng</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="vmu-course-list" class="vmu-list"></div>
+          </div>
+
+          <div class="vmu-tab-pane" data-pane="settings" style="display:none;">
+            <label class="vmu-setting-item">
+              <div>
+                <div class="vmu-setting-title">Đổi nhóm TH cùng lớp khi hết chỗ</div>
+                <div class="vmu-setting-desc">VD: N01.TH2 đầy/trùng → tự lấy N01.TH1 hoặc N01.TH3 còn chỗ (ưu tiên TH1)</div>
+              </div>
+              <span class="vmu-switch">
+                <input type="checkbox" id="vmu-set-same-lec" ${state.settings.sameLecturePracticeFallback ? 'checked' : ''} />
+                <span class="vmu-slider"></span>
+              </span>
+            </label>
+
+            <label class="vmu-setting-item">
+              <div>
+                <div class="vmu-setting-title">Nhảy sang lớp khác (N02, N03...) khi lớp gốc đầy</div>
+                <div class="vmu-setting-desc">TẮT để giữ chặt lớp N01; chỉ BẬT nếu chấp nhận đổi sang lớp khác</div>
+              </div>
+              <span class="vmu-switch">
+                <input type="checkbox" id="vmu-set-other-lec" ${state.settings.fallbackOtherLecture ? 'checked' : ''} />
+                <span class="vmu-slider"></span>
+              </span>
+            </label>
+
+            <label class="vmu-setting-item">
+              <div>
+                <div class="vmu-setting-title">Bỏ qua lớp đã đầy (X/X) trước khi bấm</div>
+                <div class="vmu-setting-desc">Đọc trước cột sĩ số để bỏ qua ngay nhóm đã kín chỗ</div>
+              </div>
+              <span class="vmu-switch">
+                <input type="checkbox" id="vmu-set-skip-full" ${state.settings.skipFullClasses ? 'checked' : ''} />
+                <span class="vmu-slider"></span>
+              </span>
+            </label>
+
+            <label class="vmu-setting-item">
+              <div>
+                <div class="vmu-setting-title">Cho phép bấm "Đổi lịch" nếu môn đã ĐK</div>
+                <div class="vmu-setting-desc">Bật khi muốn tự động đổi sang lớp hoặc giảng viên khác</div>
+              </div>
+              <span class="vmu-switch">
+                <input type="checkbox" id="vmu-set-allow-change" ${state.settings.allowChangeSchedule ? 'checked' : ''} />
+                <span class="vmu-slider"></span>
+              </span>
+            </label>
+
+            <label class="vmu-setting-item">
+              <div>
+                <div class="vmu-setting-title">Khóa chống F5 / Đóng nhầm tab</div>
+                <div class="vmu-setting-desc">Bảo vệ phiên Blazor khỏi bị đẩy lại phòng chờ</div>
+              </div>
+              <span class="vmu-switch">
+                <input type="checkbox" id="vmu-set-lock-f5" ${state.settings.lockReload ? 'checked' : ''} />
+                <span class="vmu-slider"></span>
+              </span>
+            </label>
+
+            <div style="display:flex; gap:6px; margin-top:10px;">
+              <button id="vmu-btn-reset-status" class="vmu-btn vmu-btn-soft" style="flex:1;">Đặt lại trạng thái</button>
+              <button id="vmu-btn-dom" class="vmu-btn vmu-btn-soft" style="flex:1;">Copy khung HTML</button>
+            </div>
+          </div>
+
+          <div class="vmu-tab-pane" data-pane="log" style="display:none;">
+            <div id="vmu-log-box" class="vmu-log-box"></div>
+            <div style="display:flex; justify-content:flex-end; margin-top:7px;">
+              <button id="vmu-btn-clear-log" class="vmu-btn vmu-btn-soft" style="padding:5px 10px;">Xóa nhật ký</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="vmu-footer">
+          <div class="vmu-footer-btns">
+            <button id="vmu-btn-run" class="vmu-btn vmu-btn-primary" style="flex:1.4;">▶ Bắt đầu đăng ký</button>
+            <button id="vmu-btn-stop" class="vmu-btn vmu-btn-danger" style="flex:1;" disabled>■ Dừng</button>
+          </div>
+          <div id="vmu-last-log" class="vmu-last-log">Sẵn sàng. Gợi ý tên môn được tự lấy từ bảng CTĐT trên trang.</div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(root);
+
+    const panel = document.getElementById('vmu-main-panel');
+    const miniPill = document.getElementById('vmu-minimized');
+
+    // Khôi phục vị trí đã lưu (nếu có)
+    const savedPos = loadSavedPosition();
+    if (savedPos) {
+      root.style.left = `${savedPos.left}px`;
+      root.style.top = `${savedPos.top}px`;
+      root.style.right = 'auto';
+      root.style.bottom = 'auto';
+      root.dataset.moved = '1';
+    }
+
+    // Cho phép kéo thả cả khi mở rộng (thanh tiêu đề) lẫn khi thu nhỏ (viên thuốc)
+    attachDraggable(root, document.getElementById('vmu-drag-hdr'));
+    attachDraggable(root, miniPill, () => {
+      miniPill.style.display = 'none';
+      panel.style.display = 'flex';
+      clampToViewport(root, true);
+    });
+
+    document.getElementById('vmu-btn-min').addEventListener('click', () => {
+      panel.style.display = 'none';
+      miniPill.style.display = 'flex';
+      clampToViewport(root, true);
+    });
+
+    window.addEventListener('resize', () => clampToViewport(root, false));
+
+    root.querySelectorAll('.vmu-tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    document.getElementById('vmu-inp-course').addEventListener('focus', refreshCatalogSuggestions);
+
+    const handleAddOrSave = () => {
+      let courseKey = document.getElementById('vmu-inp-course').value.trim();
+      let classInput = document.getElementById('vmu-inp-class').value.trim();
+      const teacherInput = document.getElementById('vmu-inp-teacher').value.trim();
+
+      if (!courseKey) {
+        log('Hãy nhập tên hoặc mã học phần.', 'warn');
+        return;
+      }
+
+      const m = courseKey.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+      if (m && !classInput) {
+        courseKey = m[1].trim();
+        classInput = m[2].trim();
+      }
+
+      if (state.editingId) {
+        const target = state.items.find((x) => x.id === state.editingId);
+        if (target) {
+          target.courseKey = courseKey;
+          target.classInput = classInput;
+          target.teacherInput = teacherInput;
+          target.status = 'pending';
+          target.statusText = 'Chờ xử lý';
+          target.excludedSignatures = new Set();
+        }
+        fillFormForEdit(null);
+      } else {
+        state.items.push(createRuntimeItem({ courseKey, classInput, teacherInput }));
+        document.getElementById('vmu-inp-course').value = '';
+        document.getElementById('vmu-inp-class').value = '';
+        document.getElementById('vmu-inp-teacher').value = '';
+      }
+
+      saveItems();
+      renderQueueList();
+    };
+
+    document.getElementById('vmu-btn-add').addEventListener('click', handleAddOrSave);
+    document.getElementById('vmu-btn-cancel-edit').addEventListener('click', () => fillFormForEdit(null));
+    ['vmu-inp-course', 'vmu-inp-class', 'vmu-inp-teacher'].forEach((id) => {
+      document.getElementById(id).addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') handleAddOrSave();
+      });
+    });
+
+    const bulkBox = document.getElementById('vmu-bulk-box');
+    const bulkTa = document.getElementById('vmu-bulk-ta');
+    document.getElementById('vmu-btn-bulk-toggle').addEventListener('click', () => {
+      const opening = !bulkBox.classList.contains('open');
+      if (opening) {
+        bulkTa.value = state.items.map((it) => {
+          if (it.teacherInput) return `${it.courseKey} | ${it.classInput} | ${it.teacherInput}`;
+          if (it.classInput) return `${it.courseKey} | ${it.classInput}`;
+          return it.courseKey;
+        }).join('\n');
+      }
+      bulkBox.classList.toggle('open');
+    });
+    document.getElementById('vmu-btn-bulk-close').addEventListener('click', () => bulkBox.classList.remove('open'));
+    document.getElementById('vmu-btn-bulk-apply').addEventListener('click', () => {
+      state.items = parseBulkTextToItems(bulkTa.value);
+      saveItems();
+      renderQueueList();
+      bulkBox.classList.remove('open');
+      log(`Đã cập nhật ${state.items.length} môn từ danh sách nhập nhanh.`, 'success');
+    });
+
+    document.getElementById('vmu-course-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const card = btn.closest('.vmu-card');
+      const idx = state.items.findIndex((x) => x.id === card?.dataset.id);
+      if (idx < 0) return;
+
+      const act = btn.dataset.act;
+      if (act === 'del') {
+        state.items.splice(idx, 1);
+      } else if (act === 'up' && idx > 0) {
+        [state.items[idx - 1], state.items[idx]] = [state.items[idx], state.items[idx - 1]];
+      } else if (act === 'down' && idx < state.items.length - 1) {
+        [state.items[idx + 1], state.items[idx]] = [state.items[idx], state.items[idx + 1]];
+      } else if (act === 'edit') {
+        fillFormForEdit(state.items[idx]);
+        return;
+      }
+      saveItems();
+      renderQueueList();
+    });
+
+    const bindToggle = (elId, key) => {
+      document.getElementById(elId).addEventListener('change', (e) => {
+        state.settings[key] = e.target.checked;
+        saveSettings();
+      });
+    };
+    bindToggle('vmu-set-same-lec', 'sameLecturePracticeFallback');
+    bindToggle('vmu-set-other-lec', 'fallbackOtherLecture');
+    bindToggle('vmu-set-skip-full', 'skipFullClasses');
+    bindToggle('vmu-set-allow-change', 'allowChangeSchedule');
+    bindToggle('vmu-set-lock-f5', 'lockReload');
+
+    document.getElementById('vmu-btn-reset-status').addEventListener('click', () => {
+      for (const it of state.items) {
+        it.status = 'pending';
+        it.statusText = 'Chờ xử lý';
+        it.excludedSignatures = new Set();
+      }
+      renderQueueList();
+      log('Đã đặt lại trạng thái cho toàn bộ môn học.', 'info');
+    });
+
+    document.getElementById('vmu-btn-dom').addEventListener('click', copyDomStructure);
+    document.getElementById('vmu-btn-clear-log').addEventListener('click', () => {
+      const box = document.getElementById('vmu-log-box');
+      if (box) box.innerHTML = '';
+    });
+
+    document.getElementById('vmu-btn-run').addEventListener('click', runQueue);
+    document.getElementById('vmu-btn-stop').addEventListener('click', () => {
+      setRunning(false);
+      log('Đã dừng theo yêu cầu.', 'warn');
+    });
+
+    renderQueueList();
+    if (savedPos) clampToViewport(root, false);
+    setTimeout(refreshCatalogSuggestions, 1200);
+
+    setInterval(() => {
+      const blocked = isBlazorBlocked();
+      const h1 = document.getElementById('vmu-health');
+      const h2 = document.getElementById('vmu-mini-health');
+      if (h1) {
+        h1.textContent = blocked ? '● Tạm dừng' : '● Circuit OK';
+        h1.classList.toggle('warn', Boolean(blocked));
+      }
+      if (h2) {
+        h2.textContent = blocked ? '● Dừng' : '● OK';
+        h2.classList.toggle('warn', Boolean(blocked));
+      }
+    }, 1000);
+  }
+
+  mountUI();
+})();
